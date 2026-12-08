@@ -94,6 +94,7 @@ type configState struct {
 	mergedConfig string
 	// true if the server provided configmap was empty
 	configMapIsEmpty bool
+	fragments        configFragments
 }
 
 func (c *configState) equal(other *configState) bool {
@@ -151,6 +152,8 @@ type Supervisor struct {
 
 	// Internal config state for agent use. See the [configState] struct for more details.
 	cfgState *atomic.Value
+	// The last config successfully written for the Collector, when fragment reporting is enabled.
+	writtenConfigState atomic.Pointer[configState]
 
 	// Final effective config of the Collector, as reported by the agent.
 	// Stores the full *protobufs.EffectiveConfig so all named config files
@@ -1265,13 +1268,14 @@ func (s *Supervisor) createRemoteConfigComposers(incomingConfig *protobufs.Agent
 				continue
 			}
 			if remoteConfigDeclaresResourceAttributes(item.Body) {
-				remoteConfigComposers = append(remoteConfigComposers, composeClearResourceAttributesConfig)
+				remoteConfigComposers = append(remoteConfigComposers, configComposer{compose: composeClearResourceAttributesConfig})
 			}
-			remoteConfigComposers = append(remoteConfigComposers, func() []byte {
-				return item.Body
+			remoteConfigComposers = append(remoteConfigComposers, configComposer{
+				source:  "remote:" + name,
+				compose: func() []byte { return item.Body },
 			})
 		}
-		remoteConfigComposers = append(remoteConfigComposers, s.composeRequiredResourceAttributesConfig)
+		remoteConfigComposers = append(remoteConfigComposers, configComposer{"generated:required_resource_attributes", s.composeRequiredResourceAttributesConfig})
 	}
 	return remoteConfigComposers
 }
@@ -1416,7 +1420,7 @@ func (s *Supervisor) composeOpAMPExtensionConfig() []byte {
 		"PID":                        s.pidProvider.PID(),
 		"PPIDPollInterval":           orphanPollInterval,
 		"ReportsAvailableComponents": s.config.Capabilities.ReportsAvailableComponents,
-		"ReportRawConfig":            s.config.Agent.ReportRawConfig,
+		"ReportRawConfig":            s.config.Agent.ReportRawConfig || s.config.Agent.ReportConfigFragments,
 		"IncludeResourceAttributes":  s.config.Agent.Description.IncludeResourceAttributes,
 	}
 	err := s.opampextensionTemplate.Execute(
@@ -1431,19 +1435,25 @@ func (s *Supervisor) composeOpAMPExtensionConfig() []byte {
 	return cfg.Bytes()
 }
 
-type configComposer func() []byte
+type configComposer struct {
+	source  string
+	compose func() []byte
+}
 
 type resourceAttributeTemplateValue struct {
 	Name  string
 	Value string
 }
 
-func (s *Supervisor) composeAgentConfigFiles(incomingConfig *protobufs.AgentRemoteConfig, configFiles []string) ([]byte, error) {
+func (s *Supervisor) composeAgentConfigFiles(incomingConfig *protobufs.AgentRemoteConfig, configFiles []string, fragments *configFragments) ([]byte, error) {
 	conf := confmap.New()
 
 	specialConfigComposers := map[config.SpecialConfigFile][]configComposer{
-		config.SpecialConfigFileOwnTelemetry:   {s.composeOwnTelemetryConfig, s.composeExtraTelemetryConfig},
-		config.SpecialConfigFileOpAMPExtension: {s.composeOpAMPExtensionConfig},
+		config.SpecialConfigFileOwnTelemetry: {
+			{"generated:own_telemetry", s.composeOwnTelemetryConfig},
+			{"generated:extra_telemetry", s.composeExtraTelemetryConfig},
+		},
+		config.SpecialConfigFileOpAMPExtension: {{"generated:opamp_extension", s.composeOpAMPExtensionConfig}},
 		config.SpecialConfigFileRemoteConfig:   s.createRemoteConfigComposers(incomingConfig),
 	}
 
@@ -1458,8 +1468,7 @@ func (s *Supervisor) composeAgentConfigFiles(incomingConfig *protobufs.AgentRemo
 		if strings.HasPrefix(file, "$") {
 			cfgProviders := specialConfigComposers[config.SpecialConfigFile(file)]
 			for _, cfgProvider := range cfgProviders {
-				cfgBytes := cfgProvider()
-				err := config.MergeConfFromYAML(conf, cfgBytes)
+				err := fragments.mergeYAML(conf, cfgProvider.source, cfgProvider.compose())
 				if err != nil {
 					s.telemetrySettings.Logger.Error("Could not merge special config file", zap.String("specialConfig", file), zap.Error(err))
 					return nil, err
@@ -1474,7 +1483,7 @@ func (s *Supervisor) composeAgentConfigFiles(incomingConfig *protobufs.AgentRemo
 			continue
 		}
 
-		err = config.MergeConf(conf, incomingConf)
+		err = fragments.merge(conf, "local:"+configFragmentFileName(file), incomingConf)
 		if err != nil {
 			s.telemetrySettings.Logger.Error("Could not merge local config file: "+file, zap.Error(err))
 			continue
@@ -1765,7 +1774,7 @@ func (s *Supervisor) loadLastReceivedOwnTelemetryConfig() {
 // current effective config.
 func (s *Supervisor) createEffectiveConfigMsg() *protobufs.EffectiveConfig {
 	if cfg, ok := s.effectiveConfig.Load().(*protobufs.EffectiveConfig); ok && cfg != nil {
-		return cfg
+		return s.withConfigFragments(cfg)
 	}
 
 	// Fallback: construct a single-file EffectiveConfig from the merged config
@@ -1831,6 +1840,7 @@ func (s *Supervisor) setupOwnTelemetry(_ context.Context, settings *protobufs.Co
 // 3) the local override config that is hard-coded in the Supervisor.
 func (s *Supervisor) composeMergedConfig(incomingConfig *protobufs.AgentRemoteConfig) (configChanged bool, err error) {
 	conf := confmap.New()
+	fragments := s.newConfigFragments()
 
 	configFiles := s.addSpecialConfigFiles()
 
@@ -1843,12 +1853,12 @@ func (s *Supervisor) composeMergedConfig(incomingConfig *protobufs.AgentRemoteCo
 			return false, fmt.Errorf("could not compose noop pipeline: %w", err)
 		}
 
-		if err = config.MergeConfFromYAML(conf, noopConfig); err != nil {
+		if err = fragments.mergeYAML(conf, "generated:noop_pipeline", noopConfig); err != nil {
 			return false, fmt.Errorf("could not merge noop pipeline: %w", err)
 		}
 	}
 
-	agentConfigBytes, err := s.composeAgentConfigFiles(incomingConfig, configFiles)
+	agentConfigBytes, err := s.composeAgentConfigFiles(incomingConfig, configFiles, fragments)
 	if err != nil {
 		return false, err
 	}
@@ -1868,6 +1878,9 @@ func (s *Supervisor) composeMergedConfig(incomingConfig *protobufs.AgentRemoteCo
 	newConfigState := &configState{
 		mergedConfig:     string(newMergedConfigBytes),
 		configMapIsEmpty: (incomingConfig != nil && !hasIncomingConfigMap),
+	}
+	if fragments != nil {
+		newConfigState.fragments = *fragments
 	}
 
 	configChanged = false
@@ -1896,6 +1909,9 @@ func (s *Supervisor) composeMergedConfig(incomingConfig *protobufs.AgentRemoteCo
 		// Only store after successful validation (or if validation is disabled/skipped)
 		s.cfgState.Store(newConfigState)
 		configChanged = true
+	} else if !oldConfigState.fragments.equal(newConfigState.fragments) {
+		// Keep provenance current even when the Collector config itself did not change.
+		s.cfgState.Store(newConfigState)
 	}
 
 	return configChanged, nil
@@ -1909,6 +1925,7 @@ func (s *Supervisor) composeFallbackConfig() (configChanged bool, err error) {
 	}
 
 	conf := confmap.New()
+	fragments := s.newConfigFragments()
 	// Load and merge fallback config files in order. Unlike regular config files,
 	// fallback config load failures are fatal because there is no alternate source.
 	for _, fallbackPath := range s.config.Agent.StartupFallbackConfigs {
@@ -1920,12 +1937,12 @@ func (s *Supervisor) composeFallbackConfig() (configChanged bool, err error) {
 			return false, fmt.Errorf("could not load fallback config: %w", readErr)
 		}
 
-		if err = config.MergeConf(conf, fallbackConf); err != nil {
+		if err = fragments.merge(conf, "fallback:"+configFragmentFileName(fallbackPath), fallbackConf); err != nil {
 			return false, fmt.Errorf("could not load fallback config: %w", err)
 		}
 	}
 
-	if extraCfgErr := s.loadFallbackExtraConfigs(conf); extraCfgErr != nil {
+	if extraCfgErr := s.loadFallbackExtraConfigs(conf, fragments); extraCfgErr != nil {
 		return false, extraCfgErr
 	}
 
@@ -1937,6 +1954,9 @@ func (s *Supervisor) composeFallbackConfig() (configChanged bool, err error) {
 	newConfigState := &configState{
 		mergedConfig:     string(newMergedConfigBytes),
 		configMapIsEmpty: false, // Fallback config is never empty
+	}
+	if fragments != nil {
+		newConfigState.fragments = *fragments
 	}
 
 	configChanged = false
@@ -1950,19 +1970,19 @@ func (s *Supervisor) composeFallbackConfig() (configChanged bool, err error) {
 	return configChanged, nil
 }
 
-func (s *Supervisor) loadFallbackExtraConfigs(conf *confmap.Conf) error {
-	if err := config.MergeConfFromYAML(conf, s.composeOpAMPExtensionConfig()); err != nil {
+func (s *Supervisor) loadFallbackExtraConfigs(conf *confmap.Conf, fragments *configFragments) error {
+	if err := fragments.mergeYAML(conf, "generated:opamp_extension", s.composeOpAMPExtensionConfig()); err != nil {
 		return fmt.Errorf("could not merge opamp extension config: %w", err)
 	}
 
 	if ownTelemetryConfig := s.composeOwnTelemetryConfig(); ownTelemetryConfig != nil {
-		if err := config.MergeConfFromYAML(conf, ownTelemetryConfig); err != nil {
+		if err := fragments.mergeYAML(conf, "generated:own_telemetry", ownTelemetryConfig); err != nil {
 			return fmt.Errorf("could not merge own telemetry config: %w", err)
 		}
 	}
 
 	if extraTelemetryConfig := s.composeExtraTelemetryConfig(); extraTelemetryConfig != nil {
-		if err := config.MergeConfFromYAML(conf, extraTelemetryConfig); err != nil {
+		if err := fragments.mergeYAML(conf, "generated:extra_telemetry", extraTelemetryConfig); err != nil {
 			return fmt.Errorf("could not merge extra telemetry config: %w", err)
 		}
 	}
@@ -2298,6 +2318,9 @@ func (s *Supervisor) writeAgentConfig() error {
 	if err := os.WriteFile(s.agentConfigFilePath(), []byte(cfgState.mergedConfig), 0o600); err != nil {
 		return err
 	}
+	if s.config.Agent.ReportConfigFragments {
+		s.writtenConfigState.Store(cfgState)
+	}
 	return nil
 }
 
@@ -2603,6 +2626,10 @@ func (s *Supervisor) onMessage(ctx context.Context, msg *types.MessageData) {
 	ctx, span := s.getTracer().Start(ctx, "onMessage")
 	defer span.End()
 	configChanged := false
+	var previousConfig any
+	if s.config.Agent.ReportConfigFragments {
+		previousConfig = s.cfgState.Load()
+	}
 
 	if msg.AgentIdentification != nil {
 		configChanged = s.processAgentIdentificationMessage(msg.AgentIdentification) || configChanged
@@ -2620,14 +2647,16 @@ func (s *Supervisor) onMessage(ctx context.Context, msg *types.MessageData) {
 		}) || configChanged
 	}
 
-	// Update the agent config if any messages have touched the config
-	if configChanged {
-		span.AddEvent("Config changed")
+	// Refresh the report when the Collector config or its source fragments change.
+	if configChanged || (s.config.Agent.ReportConfigFragments && previousConfig != s.cfgState.Load()) {
 		err := s.opampClient.UpdateEffectiveConfig(ctx)
 		if err != nil {
 			s.telemetrySettings.Logger.Error("The OpAMP client failed to update the effective config", zap.Error(err))
 		}
+	}
 
+	if configChanged {
+		span.AddEvent("Config changed")
 		s.telemetrySettings.Logger.Debug("Config is changed. Signal to restart the agent")
 		// Signal that there is a new config.
 		select {

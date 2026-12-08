@@ -823,7 +823,7 @@ service:
 			pidProvider:      staticPIDProvider(1234),
 		}
 
-		got, err := s.composeAgentConfigFiles(nil, s.config.Agent.ConfigFiles)
+		got, err := s.composeAgentConfigFiles(nil, s.config.Agent.ConfigFiles, nil)
 		require.NoError(t, err)
 		assert.Contains(t, string(got), "service.name")
 		assert.Contains(t, string(got), "svc")
@@ -844,7 +844,7 @@ service:
 					"": {Body: []byte("service: [")},
 				},
 			},
-		}, s.config.Agent.ConfigFiles)
+		}, s.config.Agent.ConfigFiles, nil)
 		require.Error(t, err)
 	})
 
@@ -889,7 +889,7 @@ service:
 		}
 		require.NoError(t, s.createTemplates())
 
-		got, err := s.composeAgentConfigFiles(nil, s.config.Agent.ConfigFiles)
+		got, err := s.composeAgentConfigFiles(nil, s.config.Agent.ConfigFiles, nil)
 		require.NoError(t, err)
 
 		conf, err := config.NewConfFromYAML(got)
@@ -943,7 +943,7 @@ service:
 		}
 		require.NoError(t, s.createTemplates())
 
-		got, err := s.composeAgentConfigFiles(nil, s.config.Agent.ConfigFiles)
+		got, err := s.composeAgentConfigFiles(nil, s.config.Agent.ConfigFiles, nil)
 		require.NoError(t, err)
 
 		conf, err := config.NewConfFromYAML(got)
@@ -1020,7 +1020,7 @@ service:
 `)},
 				},
 			},
-		}, s.config.Agent.ConfigFiles)
+		}, s.config.Agent.ConfigFiles, nil)
 		require.NoError(t, err)
 
 		conf, err := config.NewConfFromYAML(got)
@@ -1085,7 +1085,7 @@ service:
 `)},
 				},
 			},
-		}, s.config.Agent.ConfigFiles)
+		}, s.config.Agent.ConfigFiles, nil)
 		require.NoError(t, err)
 
 		conf, err := config.NewConfFromYAML(got)
@@ -1172,7 +1172,7 @@ service:
 `)},
 				},
 			},
-		}, s.config.Agent.ConfigFiles)
+		}, s.config.Agent.ConfigFiles, nil)
 		require.NoError(t, err)
 
 		conf, err := config.NewConfFromYAML(got)
@@ -1251,7 +1251,7 @@ service:
 `)},
 				},
 			},
-		}, s.config.Agent.ConfigFiles)
+		}, s.config.Agent.ConfigFiles, nil)
 		require.NoError(t, err)
 
 		conf, err := config.NewConfFromYAML(got)
@@ -3712,6 +3712,7 @@ func TestSupervisorReportRawConfig(t *testing.T) {
 		{name: "default"},
 		{name: "disabled", setting: "  report_raw_config: false\n"},
 		{name: "enabled", setting: "  report_raw_config: true\n", want: true},
+		{name: "fragment reporting enables raw", setting: "  report_config_fragments: true\n", want: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := setupSupervisorConfig(t, configTemplate+tt.setting)
@@ -3723,7 +3724,7 @@ func TestSupervisorReportRawConfig(t *testing.T) {
 			}
 			require.NoError(t, s.createTemplates())
 
-			agentConfig, err := s.composeAgentConfigFiles(nil, []string{string(config.SpecialConfigFileOpAMPExtension)})
+			agentConfig, err := s.composeAgentConfigFiles(nil, []string{string(config.SpecialConfigFileOpAMPExtension)}, nil)
 			require.NoError(t, err)
 			bootstrapConfig, err := s.composeNoopConfig()
 			require.NoError(t, err)

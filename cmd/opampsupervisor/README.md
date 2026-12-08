@@ -150,6 +150,33 @@ of the effective config map. The expanded configuration stays under the empty ke
 Raw configuration can expose secrets written directly in configuration files.
 Enable this option only if you trust the OpAMP server with those contents.
 
+### Configuration fragments
+
+Set `agent.report_config_fragments: true` to report the Supervisor's inputs
+alongside the effective and raw configs. This enables raw reporting on the
+Collector and requires `capabilities.reports_effective_config` to be enabled.
+
+```yaml
+agent:
+  report_config_fragments: true
+```
+
+The `fragments` entry is a YAML list of `source` and `config` pairs in merge
+order. It includes local and startup fallback files, remote config entries,
+and generated Supervisor config. Local file labels contain the basename.
+`remote:` identifies the instance-specific remote config with an empty name.
+Each fragment contains parsed config before embedded provider references are
+expanded. The Supervisor adds the entry when the Collector's raw report
+matches the configuration written by the Supervisor. Additional Collector
+inputs supplied directly on its command line are outside the Supervisor merge
+and can prevent a match.
+
+The Supervisor uses the Collector's reported raw and effective views to
+mask opaque values and values it cannot match reliably, such as removed
+fields and displaced list entries. Plaintext in visible fields, including
+some values from earlier fragments, can be reported. Enable fragment reporting
+only for a trusted OpAMP server.
+
 ## Collector crash log snippets
 
 The Supervisor can include the tail of the Collector's logs in health and remote config failure messages when the Collector process exits unexpectedly. This is disabled by default because Collector logs may contain sensitive data. To enable it, set `agent::collector_crash_log_snippet_kib` to the maximum number of log KiB to include. A value of `0` disables the feature. `4` is a reasonable starting point. The maximum value is `1024` (1 MiB).

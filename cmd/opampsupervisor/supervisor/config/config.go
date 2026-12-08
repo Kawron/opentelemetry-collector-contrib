@@ -68,6 +68,9 @@ func Load(configFile string) (Supervisor, error) {
 }
 
 func (s *Supervisor) Validate() error {
+	if s.Agent.ReportConfigFragments && !s.Capabilities.ReportsEffectiveConfig {
+		return errors.New("agent::report_config_fragments requires capabilities::reports_effective_config")
+	}
 	if s.Server.Auth == (component.ID{}) {
 		return nil
 	}
@@ -224,6 +227,7 @@ type Agent struct {
 	UseHUPConfigReload          bool              `mapstructure:"use_hup_config_reload"`
 	ValidateConfig              bool              `mapstructure:"validate_config"`
 	ReportRawConfig             bool              `mapstructure:"report_raw_config"`
+	ReportConfigFragments       bool              `mapstructure:"report_config_fragments"`
 	ConfigFiles                 []string          `mapstructure:"config_files"`
 	Arguments                   []string          `mapstructure:"args"`
 	Env                         map[string]string `mapstructure:"env"`

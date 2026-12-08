@@ -849,13 +849,19 @@ func TestSupervisor_Validate(t *testing.T) {
 	nopFactory := extensiontest.NewNopFactory()
 
 	testCases := []struct {
-		name        string
-		auth        component.ID
-		extensions  extensions.Config
-		errContains string
+		name                  string
+		auth                  component.ID
+		extensions            extensions.Config
+		reportConfigFragments bool
+		errContains           string
 	}{
 		{
 			name: "auth unset",
+		},
+		{
+			name:                  "fragment reporting requires effective config",
+			reportConfigFragments: true,
+			errContains:           "agent::report_config_fragments requires capabilities::reports_effective_config",
 		},
 		{
 			name: "auth references existing extension",
@@ -890,6 +896,7 @@ func TestSupervisor_Validate(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := Supervisor{
 				Server:     OpAMPServer{Auth: tc.auth},
+				Agent:      Agent{ReportConfigFragments: tc.reportConfigFragments},
 				Extensions: tc.extensions,
 			}
 			err := cfg.Validate()
