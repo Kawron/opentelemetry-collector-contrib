@@ -161,15 +161,16 @@ agent:
   report_config_fragments: true
 ```
 
-The `fragments` entry is a YAML list of `source` and `config` pairs in merge
-order. It includes local and startup fallback files, remote config entries,
-and generated Supervisor config. Local file labels contain the basename.
-`remote:` identifies the instance-specific remote config with an empty name.
-Each fragment contains parsed config before embedded provider references are
-expanded. The Supervisor adds the entry when the Collector's raw report
-matches the configuration written by the Supervisor. Additional Collector
-inputs supplied directly on its command line are outside the Supervisor merge
-and can prevent a match.
+Each local file, startup fallback file, remote config entry, and generated
+Supervisor fragment gets its own OpAMP config map entry. A key such as
+`fragments/0002/local:collector.yaml` gives the merge position and source.
+Sort the keys to display them in merge order. File labels contain the
+basename, and `remote:` identifies the instance-specific remote config with
+an empty name. Each entry contains the fragment's YAML before embedded
+provider references are expanded. The Supervisor adds the entries when the
+Collector's raw report matches the configuration written by the Supervisor.
+Additional Collector inputs supplied directly on its command line are outside
+the Supervisor merge and can prevent a match.
 
 The Supervisor uses the Collector's reported raw and effective views to
 mask opaque values and values it cannot match reliably, such as removed

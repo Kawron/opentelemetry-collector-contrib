@@ -4,8 +4,11 @@
 package supervisor
 
 import (
+	"fmt"
+	"net/url"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 
 	"github.com/open-telemetry/opamp-go/protobufs"
@@ -18,13 +21,13 @@ import (
 	"github.com/open-telemetry/opentelemetry-collector-contrib/cmd/opampsupervisor/supervisor/config"
 )
 
-const configFragmentsKey = "fragments"
+const configFragmentKeyPrefix = "fragments/"
 
 var configFragmentRedaction = configopaque.String("").String()
 
 type configFragment struct {
-	Source string         `yaml:"source"`
-	Config map[string]any `yaml:"config"`
+	Source string
+	Config map[string]any
 }
 
 type configFragments []configFragment
@@ -84,9 +87,6 @@ func (s *Supervisor) withConfigFragments(report *protobufs.EffectiveConfig) *pro
 	}
 
 	entries := report.GetConfigMap().GetConfigMap()
-	if _, exists := entries[configFragmentsKey]; exists {
-		return report
-	}
 	raw, effective := entries["raw"], entries[""]
 	if raw == nil || effective == nil || len(raw.Body) == 0 || len(effective.Body) == 0 {
 		return report
@@ -106,20 +106,26 @@ func (s *Supervisor) withConfigFragments(report *protobufs.EffectiveConfig) *pro
 	}
 
 	effectiveMap := effectiveConf.ToStringMap()
-	safeFragments := make(configFragments, 0, len(state.fragments))
-	for _, fragment := range state.fragments {
-		safeFragments = append(safeFragments, configFragment{
-			Source: fragment.Source,
-			Config: redactFragmentMap(fragment.Config, rawMap, effectiveMap),
-		})
-	}
-	body, err := yaml.Marshal(safeFragments)
-	if err != nil {
-		s.telemetrySettings.Logger.Warn("Could not marshal config fragments", zap.String("config_map_key", configFragmentsKey))
-		return report
-	}
 	result := proto.Clone(report).(*protobufs.EffectiveConfig)
-	result.ConfigMap.ConfigMap[configFragmentsKey] = &protobufs.AgentConfigObject{Body: body, ContentType: "text/yaml"}
+	resultEntries := result.GetConfigMap().GetConfigMap()
+	orderWidth := max(4, len(strconv.Itoa(len(state.fragments))))
+	for i, fragment := range state.fragments {
+		body, err := yaml.Marshal(redactFragmentMap(fragment.Config, rawMap, effectiveMap))
+		if err != nil {
+			s.telemetrySettings.Logger.Warn("Could not marshal config fragment", zap.Int("merge_position", i+1))
+			continue
+		}
+
+		baseKey := fmt.Sprintf("%s%0*d/%s", configFragmentKeyPrefix, orderWidth, i+1, url.PathEscape(fragment.Source))
+		key := baseKey
+		for suffix := 1; ; suffix++ {
+			if _, exists := resultEntries[key]; !exists {
+				break
+			}
+			key = fmt.Sprintf("%s~%d", baseKey, suffix)
+		}
+		resultEntries[key] = &protobufs.AgentConfigObject{Body: body, ContentType: "text/yaml"}
+	}
 	return result
 }
 
